@@ -31,6 +31,13 @@ namespace CitiesIIAgentBridge
         private bool disposed;
         private bool faulted;
         private bool mailboxContended;
+        private JArray roadBatch;
+        private int roadBatchIndex;
+        private bool roadBatchPieceRunning;
+        private string roadBatchOperation;
+        private JArray roadBatchPieces;
+        private List<Entity> roadBatchEdges;
+        private bool roadBatchStop;
         private const string ModVersion = "0.5.0";
 
         public void OnLoad(UpdateSystem updateSystem)
@@ -45,6 +52,7 @@ namespace CitiesIIAgentBridge
             mailbox = new Mailbox(root, Dispatch, () => citySession);
             updater = Tick;
             ConstructionAccess.Allowed = () => !disposed && settings.AllowControl && !File.Exists(Path.Combine(mailbox.Root, "STOP"));
+            ConstructionAccess.OnFinish = OnConstructionFinished;
             updateSystem.UpdateAt<BridgeRoadTool>(SystemUpdatePhase.ToolUpdate);
             updateSystem.UpdateAt<BridgeZoneTool>(SystemUpdatePhase.ToolUpdate);
             updateSystem.UpdateAt<BridgeDistrictTool>(SystemUpdatePhase.ToolUpdate);
@@ -55,6 +63,104 @@ namespace CitiesIIAgentBridge
             try { mailbox.Publish(new JObject { ["status"] = "starting", ["modVersion"] = ModVersion }); }
             catch (IOException e) when (Mailbox.IsSharingViolation(e)) { MailboxContention(e); }
             log.Info("Bridge loaded; mailbox: " + root);
+        }
+
+        // One request, many pieces: each piece runs the normal native build,
+        // one lane check covers them all at the end.
+        private JObject StartRoadBatch(JObject args)
+        {
+            if (roadBatch != null) throw new ArgumentException("road_batch_in_progress");
+            var roads = args["roads"] as JArray;
+            if (roads == null || roads.Count < 1 || roads.Count > 500)
+                throw new ArgumentException("roads_must_be_1_to_500");
+            string id = ConstructionAccess.Begin("roads");
+            roadBatch = roads; roadBatchIndex = 0; roadBatchOperation = id; roadBatchPieceRunning = false;
+            roadBatchPieces = new JArray(); roadBatchEdges = new List<Entity>();
+            roadBatchStop = (bool?)args["stopOnFailure"] != false;
+            var job = ConstructionAccess.Results[id];
+            job["status"] = "queued"; job["pieces"] = roadBatchPieces;
+            job["built"] = 0; job["failed"] = 0;
+            DriveRoadBatch();
+            return ConstructionAccess.Status(id);
+        }
+
+        private void DriveRoadBatch()
+        {
+            if (roadBatch == null || roadBatchPieceRunning) return;
+            if (roadBatchIndex >= roadBatch.Count) { FinishRoadBatch(); return; }
+            World world = RequireCity();
+            var tools = world.GetExistingSystemManaged<ToolSystem>();
+            var fallback = world.GetExistingSystemManaged<DefaultToolSystem>();
+            if (tools != null && fallback != null && tools.activeTool != fallback) tools.activeTool = fallback;
+            try
+            {
+                roadBatchPieceRunning = true;
+                StartRoad((JObject)roadBatch[roadBatchIndex], roadBatchOperation);
+            }
+            catch (Exception e)
+            {
+                RecordRoadPiece("failed", e.Message);
+                roadBatchIndex++;
+                roadBatchPieceRunning = false;
+                if (roadBatchStop) roadBatchIndex = roadBatch.Count;
+            }
+        }
+
+        private void RecordRoadPiece(string status, string error)
+        {
+            var job = ConstructionAccess.Results[roadBatchOperation];
+            var piece = new JObject
+            {
+                ["index"] = roadBatchIndex,
+                ["status"] = status,
+                ["error"] = error,
+                ["created"] = (job["createdRoads"] as JArray)?.DeepClone(),
+            };
+            if (job["createdEdges"] is JArray made)
+            {
+                foreach (var row in made)
+                    if (row is JObject o)
+                        roadBatchEdges.Add(new Entity { Index = (int)o["index"], Version = (int)o["version"] });
+                job.Remove("createdEdges");
+            }
+            roadBatchPieces.Add(piece);
+            job["built"] = (int)job["built"] + (status == "complete" ? 1 : 0);
+            job["failed"] = (int)job["failed"] + (status == "complete" ? 0 : 1);
+            job.Remove("createdRoads"); job.Remove("laneCheck"); job.Remove("error");
+        }
+
+        private void OnConstructionFinished(string id, string status)
+        {
+            if (roadBatch == null || id != roadBatchOperation) return;
+            roadBatchPieceRunning = false;
+            RecordRoadPiece(status, (string)ConstructionAccess.Results[id]["error"]);
+            roadBatchIndex++;
+            if (status != "complete" && roadBatchStop) roadBatchIndex = roadBatch.Count;
+        }
+
+        private void FinishRoadBatch()
+        {
+            string id = roadBatchOperation;
+            World world = RequireCity();
+            var job = ConstructionAccess.Results[id];
+            job["laneCheck"] = roadBatchEdges.Count > 0
+                ? LaneCheck.Evaluate(world.EntityManager, roadBatchEdges)
+                : new JObject { ["state"] = "no_new_edges" };
+            int failed = (int)job["failed"];
+            roadBatch = null; roadBatchPieces = null; roadBatchEdges = null; roadBatchOperation = null;
+            ConstructionAccess.Finish(id, failed > 0 ? "failed" : "complete", failed > 0 ? "piece_failed" : null);
+        }
+
+        private JObject ResetTool()
+        {
+            World world = RequireCity();
+            if (ConstructionAccess.Active != null)
+                ConstructionAccess.Finish(ConstructionAccess.Active, "interrupted", "reset_tool");
+            var tools = world.GetExistingSystemManaged<ToolSystem>();
+            var fallback = world.GetExistingSystemManaged<DefaultToolSystem>();
+            if (tools != null && fallback != null && tools.activeTool != fallback)
+                tools.activeTool = fallback;
+            return new JObject { ["status"] = "complete" };
         }
 
         private void OnPreload(Purpose purpose, GameMode mode)
@@ -146,7 +252,7 @@ namespace CitiesIIAgentBridge
         private JObject Dispatch(string command, JObject args)
         {
             // These status polls must not terminate an active bounded simulation step.
-            bool statusOnly = command == "ping" || command == "get_capabilities" || command == "get_operation" || command == "get_batch" || command == "get_simulation_step";
+            bool statusOnly = command == "ping" || command == "get_capabilities" || command == "get_operation" || command == "get_batch" || command == "get_simulation_step" || command == "get_course_schema";
             if(!statusOnly && command != "simulate_step" && command != "cancel_simulation_step" && command != "set_simulation_speed" && command != "set_camera")
             {
                 if(settings.AllowControl) PauseAnalysis();
@@ -160,9 +266,9 @@ namespace CitiesIIAgentBridge
                 case "ping": return new JObject { ["pong"] = true, ["modVersion"] = ModVersion };
                 case "get_capabilities": return new JObject
                 {
-                    ["read"] = new JArray("ping", "get_capabilities", "get_city_state", "get_camera", "get_selected", "inspect_entity", "get_water_facilities"),
-                    ["control"] = new JArray("create_district","edit_district","set_service_districts","set_camera", "set_simulation_speed", "build_road", "build_network", "upgrade_network", "zone_rectangle", "clear_zoning", "place_building", "relocate_building", "demolish", "purchase_tiles", "set_tax", "set_service_budget", "save_checkpoint", "batch_execute"),
-                    ["constructionQueries"] = new JArray("get_build_prefabs", "get_prefab_details", "get_network", "get_network_edges", "trace_network", "get_zone_cells", "get_operation", "get_batch", "get_city_management", "get_services", "sample_terrain", "get_tiles", "get_buildings", "diagnose_connections"),
+                    ["read"] = new JArray("ping", "get_capabilities", "get_city_state", "get_camera", "get_selected", "inspect_entity", "get_water_facilities", "get_lane_graph", "get_edge_lanes", "get_lane_paths"),
+                    ["control"] = new JArray("create_district","edit_district","set_service_districts","set_camera", "set_simulation_speed", "build_road", "build_network", "upgrade_network", "zone_rectangle", "clear_zoning", "place_building", "relocate_building", "demolish", "purchase_tiles", "set_tax", "set_service_budget", "save_checkpoint", "batch_execute", "connect_lanes", "build_roads", "reset_tool", "build_courses", "place_object"),
+                    ["constructionQueries"] = new JArray("get_build_prefabs", "get_prefab_details", "get_network", "get_network_edges", "trace_network", "get_zone_cells", "get_operation", "get_batch", "get_city_management", "get_services", "sample_terrain", "get_tiles", "get_buildings", "diagnose_connections", "get_course_schema", "get_prefab_subnets", "patch_prefab_subnets", "get_net_prefab", "patch_net_prefab", "connect_lanes"),
                     ["buildVersion"] = ModVersion, ["liveValidation"] = "community_binary_requires_live_validation",
                     ["visibility"] = new JObject {
                         ["districtAtlas"] = true, ["districtServiceAssignments"] = true,
@@ -220,11 +326,24 @@ namespace CitiesIIAgentBridge
                 case "get_prefab_details": return PrefabDetails(args);
                 case "get_network": return Network(args);
                 case "get_network_edges": return NetworkEdges(args);
+                case "get_lane_graph": return LaneGraph(args);
+                case "get_edge_lanes": return EdgeLanes(args);
+                case "get_lane_paths": return LanePaths(args);
+                case "connect_lanes": RequireControl(); return ConnectLanes(args);
+                case "get_prefab_subnets": return PrefabSubNets(args);
+                case "patch_prefab_subnets": RequireControl(); return PatchPrefabSubNets(args);
+                case "get_net_prefab": return GetNetPrefab(args);
+                case "patch_net_prefab": RequireControl(); return PatchNetPrefab(args);
+                case "get_course_schema": return CourseSchema();
                 case "trace_network": return NetworkPath(args);
                 case "upgrade_network": return UpgradeNetwork(args);
                 case "purchase_tiles": return PurchaseTiles(args);
                 case "get_zone_cells": return ZoneCells(args);
                 case "build_road": RequireControl(); return StartRoad(args);
+                case "build_roads": RequireControl(); return StartRoadBatch(args);
+                case "build_courses": RequireControl(); return StartCourses(args);
+                case "place_object": RequireControl(); return PlaceAnyObject(args);
+                case "reset_tool": return ResetTool();
                 case "build_network": RequireControl(); return StartRoad(args);
                 case "place_building": return PlaceBuilding(args);
                 case "relocate_building": if (args["moveIndex"] == null) throw new ArgumentException("moveIndex_required"); return PlaceBuilding(args);
