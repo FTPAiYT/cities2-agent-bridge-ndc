@@ -22,8 +22,17 @@ namespace CitiesIIAgentBridge
         internal static Func<bool> Allowed;
         internal static Dictionary<string, JObject> Results = new Dictionary<string, JObject>();
         internal static string Active;
-        internal static string Begin(string kind)
+        internal static Action<string, string> OnFinish;
+        internal static string Begin(string kind, string existing = null)
         {
+            if (existing != null)
+            {
+                if (!Results.TryGetValue(existing, out var job)) throw new ArgumentException("operation_not_found");
+                if (Active != null && Active != existing) throw new InvalidOperationException("construction_busy");
+                Active = existing;
+                job["status"] = "running";
+                return existing;
+            }
             if (Active != null) throw new InvalidOperationException("construction_busy");
             string id = Guid.NewGuid().ToString("N");
             Results[id] = new JObject { ["id"] = id, ["kind"] = kind, ["status"] = "queued" };
@@ -36,6 +45,7 @@ namespace CitiesIIAgentBridge
             Results[id]["status"] = status;
             if (error != null) Results[id]["error"] = error;
             if(Active == id) Active = null;
+            try { OnFinish?.Invoke(id, status); } catch { }
         }
         internal static object Call(Type type, object target, string name, params object[] args)
         {
@@ -79,14 +89,17 @@ namespace CitiesIIAgentBridge
         private ControlPoint start, end;
         internal ControlPoint[] ExtraPoints; internal Mode RequestedMode = Mode.Straight;
         internal float RequestedElevation;
+        internal bool SuppressLaneCheck;
+        internal string ExistingOperation;
         private HashSet<Entity> before;
         private int maxCost;
         internal Entity Replacement;
         private Entity expectedPrefab;
+        private List<Entity> createdEdges;
         private DateTime deadline;
         public void Begin(NetPrefab road, ControlPoint a, ControlPoint b, int budget)
         {
-            operation = ConstructionAccess.Begin("road");
+            operation = ConstructionAccess.Begin("road", ExistingOperation);
             start = a; end = b; maxCost = budget; stage = 0; frames = 0;
             deadline = DateTime.UtcNow.AddSeconds(20);
             before = ConstructionAccess.Roads(EntityManager);
@@ -136,12 +149,41 @@ namespace CitiesIIAgentBridge
                     applyMode = ApplyMode.Clear;
                     if (++frames < 4) return deps;
                     var created = new JArray();
+                    var createdEntities = new List<Entity>();
                     foreach (var entity in ConstructionAccess.Roads(EntityManager))
-                        if (!before.Contains(entity) && EntityManager.HasComponent<PrefabRef>(entity) && EntityManager.GetComponentData<PrefabRef>(entity).m_Prefab == expectedPrefab) created.Add(new JObject { ["index"] = entity.Index, ["version"] = entity.Version });
+                        if (!before.Contains(entity) && EntityManager.HasComponent<PrefabRef>(entity) && EntityManager.GetComponentData<PrefabRef>(entity).m_Prefab == expectedPrefab)
+                        {
+                            created.Add(new JObject { ["index"] = entity.Index, ["version"] = entity.Version });
+                            createdEntities.Add(entity);
+                        }
                     ConstructionAccess.Results[operation]["createdRoads"] = created;
                     bool replaced = Replacement != Entity.Null && EntityManager.Exists(Replacement) && EntityManager.HasComponent<PrefabRef>(Replacement) && EntityManager.GetComponentData<PrefabRef>(Replacement).m_Prefab == expectedPrefab;
                     if (replaced) ConstructionAccess.Results[operation]["upgradedEntity"] = NativeBuild.Id(Replacement);
                     if (created.Count == 0 && !replaced) throw new InvalidOperationException("network_change_not_observed");
+                    createdEdges = createdEntities;
+                    stage = 3; frames = 0; return deps;
+                }
+                if (stage == 3)
+                {
+                    // Lane entities are generated a few frames after the edges;
+                    // judge the build once they are there. A batch piece skips
+                    // this and exposes its edges for the batch's single check.
+                    applyMode = ApplyMode.Clear;
+                    if (++frames < 10) return deps;
+                    var built = createdEdges ?? new List<Entity>();
+                    if (SuppressLaneCheck)
+                    {
+                        var made = new JArray();
+                        foreach (Entity v in built) made.Add(new JObject { ["index"] = v.Index, ["version"] = v.Version });
+                        ConstructionAccess.Results[operation]["createdEdges"] = made;
+                    }
+                    else
+                    {
+                        var lanes = built.Count > 0
+                            ? LaneCheck.Evaluate(EntityManager, built)
+                            : new JObject { ["state"] = "no_new_edges" };
+                        ConstructionAccess.Results[operation]["laneCheck"] = lanes;
+                    }
                     Finish("complete");
                 }
             }
