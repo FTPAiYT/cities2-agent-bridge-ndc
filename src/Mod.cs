@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using Colossal.Logging;
@@ -19,18 +20,27 @@ using UnityEngine;
 
 namespace CitiesIIAgentBridge
 {
-    // Main-thread mailbox with native construction-tool subclasses; no Harmony patches.
+    // Main-thread HTTP bridge with native construction-tool subclasses; no Harmony patches.
     public sealed partial class Mod : IMod
     {
         private ILog log;
-        private Mailbox mailbox;
+        private BridgeState state;
+        private HttpBridge http;
         private BridgeSettings settings;
         private Func<bool> updater;
+        private JArray roadBatch;
+        private int roadBatchIndex;
+        private bool roadBatchPieceRunning;
+        private string roadBatchOperation;
+        private JArray roadBatchPieces;
+        private List<Entity> roadBatchEdges;
+        private bool roadBatchStop;
         private string citySession;
+        private string modSession;
         private DateTime nextTick;
         private bool disposed;
         private bool faulted;
-        private bool mailboxContended;
+        private bool lastAutoControl;
         private const string ModVersion = "0.5.0";
 
         public void OnLoad(UpdateSystem updateSystem)
@@ -38,23 +48,130 @@ namespace CitiesIIAgentBridge
             // IMod instances may be allocated without running constructors/field initializers.
             log = LogManager.GetLogger("CitiesIIAgentBridge").SetShowsErrorsInUI(false);
             citySession = Guid.NewGuid().ToString("N");
+            modSession = Guid.NewGuid().ToString("N");
             settings = new BridgeSettings(this);
             settings.RegisterInOptionsUI();
             GameManager.instance.localizationManager.AddSource("en-US", new LocaleEN(settings));
             string root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CitiesIIAgentBridge");
-            mailbox = new Mailbox(root, Dispatch, () => citySession);
+            state = new BridgeState(root);
+            try
+            {
+                // ModSetting persistence is not guaranteed across game restarts;
+                // mirror Auto-enable in a file owned by the bridge.
+                if (File.Exists(state.AutoControlFile))
+                {
+                    settings.AutoEnableControl = true;
+                    settings.AllowControl = true;
+                }
+            }
+            catch (Exception e) { log?.Warn("auto-control preference: " + e.Message); }
+            lastAutoControl = settings.AutoEnableControl;
+            int httpPort = 18081;
+            int parsedPort;
+            if (int.TryParse(Environment.GetEnvironmentVariable("CS2_MOD_HTTP_PORT"), out parsedPort) &&
+                parsedPort > 0 && parsedPort < 65536) httpPort = parsedPort;
+            try { http = new HttpBridge(httpPort); http.Start(); log.Info("HTTP bridge listening on 127.0.0.1:" + httpPort); }
+            catch (Exception e) { log?.Warn("HTTP bridge failed: " + e.Message); }
             updater = Tick;
-            ConstructionAccess.Allowed = () => !disposed && settings.AllowControl && !File.Exists(Path.Combine(mailbox.Root, "STOP"));
+            ConstructionAccess.Allowed = () => !disposed && settings.AllowControl && !state.StopRequested;
             updateSystem.UpdateAt<BridgeRoadTool>(SystemUpdatePhase.ToolUpdate);
+            updateSystem.UpdateAt<BridgeCourseTool>(SystemUpdatePhase.ToolUpdate);
             updateSystem.UpdateAt<BridgeZoneTool>(SystemUpdatePhase.ToolUpdate);
             updateSystem.UpdateAt<BridgeDistrictTool>(SystemUpdatePhase.ToolUpdate);
             updateSystem.UpdateAt<BridgeObjectTool>(SystemUpdatePhase.ToolUpdate);
             updateSystem.UpdateAt<BridgeBulldozeTool>(SystemUpdatePhase.ToolUpdate);
+            ConstructionAccess.OnFinish = OnConstructionFinished;
             GameManager.instance.onGamePreload += OnPreload;
             GameManager.instance.RegisterUpdater(updater);
-            try { mailbox.Publish(new JObject { ["status"] = "starting", ["modVersion"] = ModVersion }); }
-            catch (IOException e) when (Mailbox.IsSharingViolation(e)) { MailboxContention(e); }
-            log.Info("Bridge loaded; mailbox: " + root);
+            try { state.Publish(modSession, citySession, new JObject { ["status"] = "starting", ["modVersion"] = ModVersion }); }
+            catch (Exception e) { log?.Warn("state publish: " + e.Message); }
+            log.Info("Bridge loaded; HTTP state root: " + root);
+        }
+
+        // One request, many pieces: each piece runs the normal native build,
+        // one lane check covers them all at the end.
+        private JObject StartRoadBatch(JObject args)
+        {
+            if (roadBatch != null) throw new ArgumentException("road_batch_in_progress");
+            var roads = args["roads"] as JArray;
+            if (roads == null || roads.Count < 1 || roads.Count > 500)
+                throw new ArgumentException("roads_must_be_1_to_500");
+            string id = ConstructionAccess.Begin("roads");
+            roadBatch = roads; roadBatchIndex = 0; roadBatchOperation = id; roadBatchPieceRunning = false;
+            roadBatchPieces = new JArray(); roadBatchEdges = new List<Entity>();
+            roadBatchStop = (bool?)args["stopOnFailure"] != false;
+            var job = ConstructionAccess.Results[id];
+            job["status"] = "queued"; job["pieces"] = roadBatchPieces;
+            job["built"] = 0; job["failed"] = 0;
+            DriveRoadBatch();
+            return ConstructionAccess.Status(id);
+        }
+
+        private void DriveRoadBatch()
+        {
+            if (roadBatch == null || roadBatchPieceRunning) return;
+            if (roadBatchIndex >= roadBatch.Count) { FinishRoadBatch(); return; }
+            World world = RequireCity();
+            var tools = world.GetExistingSystemManaged<ToolSystem>();
+            var fallback = world.GetExistingSystemManaged<DefaultToolSystem>();
+            if (tools != null && fallback != null && tools.activeTool != fallback) tools.activeTool = fallback;
+            try
+            {
+                roadBatchPieceRunning = true;
+                StartRoad((JObject)roadBatch[roadBatchIndex], roadBatchOperation);
+            }
+            catch (Exception e)
+            {
+                RecordRoadPiece("failed", e.Message);
+                roadBatchIndex++;
+                roadBatchPieceRunning = false;
+                if (roadBatchStop) roadBatchIndex = roadBatch.Count;
+            }
+        }
+
+        private void RecordRoadPiece(string status, string error)
+        {
+            var job = ConstructionAccess.Results[roadBatchOperation];
+            var piece = new JObject
+            {
+                ["index"] = roadBatchIndex,
+                ["status"] = status,
+                ["error"] = error,
+                ["created"] = (job["createdRoads"] as JArray)?.DeepClone(),
+            };
+            if (job["createdEdges"] is JArray made)
+            {
+                foreach (var row in made)
+                    if (row is JObject o)
+                        roadBatchEdges.Add(new Entity { Index = (int)o["index"], Version = (int)o["version"] });
+                job.Remove("createdEdges");
+            }
+            roadBatchPieces.Add(piece);
+            job["built"] = (int)job["built"] + (status == "complete" ? 1 : 0);
+            job["failed"] = (int)job["failed"] + (status == "complete" ? 0 : 1);
+            job.Remove("createdRoads"); job.Remove("laneCheck"); job.Remove("error");
+        }
+
+        private void OnConstructionFinished(string id, string status)
+        {
+            if (roadBatch == null || id != roadBatchOperation) return;
+            roadBatchPieceRunning = false;
+            RecordRoadPiece(status, (string)ConstructionAccess.Results[id]["error"]);
+            roadBatchIndex++;
+            if (status != "complete" && roadBatchStop) roadBatchIndex = roadBatch.Count;
+        }
+
+        private void FinishRoadBatch()
+        {
+            string id = roadBatchOperation;
+            World world = RequireCity();
+            var job = ConstructionAccess.Results[id];
+            job["laneCheck"] = roadBatchEdges.Count > 0
+                ? LaneCheck.Evaluate(world.EntityManager, roadBatchEdges)
+                : new JObject { ["state"] = "no_new_edges" };
+            int failed = (int)job["failed"];
+            roadBatch = null; roadBatchPieces = null; roadBatchEdges = null; roadBatchOperation = null;
+            ConstructionAccess.Finish(id, failed > 0 ? "failed" : "complete", failed > 0 ? "piece_failed" : null);
         }
 
         private void OnPreload(Purpose purpose, GameMode mode)
@@ -66,11 +183,13 @@ namespace CitiesIIAgentBridge
             if (batch != null && (string)batch["status"] == "running") { batch["status"] = "interrupted"; batch["error"] = "city_changed"; }
             citySession = Guid.NewGuid().ToString("N");
             // Changing saves invalidates pending control permission as well as entity IDs.
-            settings.AllowControl = false;
+            settings.AllowControl = settings.AutoEnableControl;
         }
 
         public void OnDispose()
         {
+            SyncAutoControl();
+            try { http?.Stop(); } catch { }
             FinishSimulation("mod_disposed");
             disposed = true;
             if (GameManager.instance != null)
@@ -79,7 +198,7 @@ namespace CitiesIIAgentBridge
                 GameManager.instance.onGamePreload -= OnPreload;
             }
             settings?.UnregisterInOptionsUI();
-            try { mailbox?.Publish(new JObject { ["status"] = "stopped", ["modVersion"] = ModVersion }); }
+            try { state?.Publish(modSession, citySession, new JObject { ["status"] = "stopped", ["modVersion"] = ModVersion }); }
             catch (Exception e) { log?.Warn(e.Message); }
             log?.Info("Bridge disposed");
         }
@@ -87,28 +206,29 @@ namespace CitiesIIAgentBridge
         private bool Tick()
         {
             if (disposed) return true; // MainThreadDispatcher removes a callback returning true.
+            SyncAutoControl();
+            DriveRoadBatch();
+            if (http != null) http.Pump(Dispatch);
             if (DateTime.UtcNow < nextTick) return false;
             nextTick = DateTime.UtcNow.AddMilliseconds(250);
             try
             {
-                bool communicated = BridgeTick.Run(
-                    () => { if (File.Exists(Path.Combine(mailbox.Root, "STOP"))) settings.AllowControl = false; },
-                    SimulationTick,
-                    () => mailbox.Publish(new JObject
+                if (state.StopRequested) settings.AllowControl = false;
+                SimulationTick();
+                try
                 {
-                    ["status"] = "ready", ["modVersion"] = ModVersion,
-                    ["gameVersion"] = Application.version,
-                    ["gameMode"] = GameManager.instance.gameMode.ToString(),
-                    ["loading"] = GameManager.instance.isGameLoading,
-                    ["controlEnabled"] = settings.AllowControl,
-                    ["pid"] = System.Diagnostics.Process.GetCurrentProcess().Id
-                }),
-                    () => mailbox.Pump(), WorkflowTick, MailboxContention);
-                if (communicated && mailboxContended)
-                {
-                    log.Info("Mailbox access recovered; control permission was not changed by recovery.");
-                    mailboxContended = false;
+                    state.Publish(modSession, citySession, new JObject
+                    {
+                        ["status"] = "ready", ["modVersion"] = ModVersion,
+                        ["gameVersion"] = Application.version,
+                        ["gameMode"] = GameManager.instance.gameMode.ToString(),
+                        ["loading"] = GameManager.instance.isGameLoading,
+                        ["controlEnabled"] = settings.AllowControl,
+                        ["pid"] = System.Diagnostics.Process.GetCurrentProcess().Id
+                    });
                 }
+                catch (Exception e) { if (!faulted) log.Warn("state publish: " + e.Message); }
+                WorkflowTick();
                 faulted = false;
             }
             catch (Exception e)
@@ -121,11 +241,17 @@ namespace CitiesIIAgentBridge
             return false;
         }
 
-        private void MailboxContention(IOException error)
+        private void SyncAutoControl()
         {
-            if (!mailboxContended)
-                log.Warn("Temporary mailbox file lock; retrying on subsequent ticks. " + error.Message);
-            mailboxContended = true;
+            if (settings.AutoEnableControl == lastAutoControl) return;
+            lastAutoControl = settings.AutoEnableControl;
+            try
+            {
+                string flag = state.AutoControlFile;
+                if (lastAutoControl) File.WriteAllText(flag, "1");
+                else if (File.Exists(flag)) File.Delete(flag);
+            }
+            catch (Exception e) { log?.Warn("auto-control preference: " + e.Message); }
         }
 
         private World RequireCity()
@@ -139,18 +265,29 @@ namespace CitiesIIAgentBridge
 
         private void RequireControl()
         {
-            if (!settings.AllowControl || File.Exists(Path.Combine(mailbox.Root, "STOP")))
+            if (!settings.AllowControl || state.StopRequested)
                 throw new InvalidOperationException("control_disabled: enable it in Options > Cities II Agent Bridge");
+        }
+
+        private JObject ResetTool()
+        {
+            World world = RequireCity();
+            if (ConstructionAccess.Active != null)
+                ConstructionAccess.Finish(ConstructionAccess.Active, "interrupted", "reset_tool");
+            var tools = world.GetExistingSystemManaged<ToolSystem>();
+            var fallback = world.GetExistingSystemManaged<DefaultToolSystem>();
+            if (tools != null && fallback != null && tools.activeTool != fallback)
+                tools.activeTool = fallback;
+            return new JObject { ["status"] = "complete" };
         }
 
         private JObject Dispatch(string command, JObject args)
         {
             // These status polls must not terminate an active bounded simulation step.
-            bool statusOnly = command == "ping" || command == "get_capabilities" || command == "get_operation" || command == "get_batch" || command == "get_simulation_step";
+            bool statusOnly = command == "ping" || command == "get_capabilities" || command == "get_course_schema" || command == "get_operation" || command == "get_batch" || command == "get_simulation_step";
             if(!statusOnly && command != "simulate_step" && command != "cancel_simulation_step" && command != "set_simulation_speed" && command != "set_camera")
             {
-                if(settings.AllowControl) PauseAnalysis();
-                else if(RequireCity().GetExistingSystemManaged<SimulationSystem>().selectedSpeed != 0)
+                if(!settings.AllowControl && RequireCity().GetExistingSystemManaged<SimulationSystem>().selectedSpeed != 0)
                     throw new InvalidOperationException("pause_game_before_analysis_or_enable_bridge_controls");
             }
             if(!dispatchingBatch && (string)batch?["status"] == "running" && (Array.IndexOf(batchCommands,command)>=0 || command=="preview_building" || command=="plan_neighborhood" || command=="execute_neighborhood"))
@@ -160,9 +297,9 @@ namespace CitiesIIAgentBridge
                 case "ping": return new JObject { ["pong"] = true, ["modVersion"] = ModVersion };
                 case "get_capabilities": return new JObject
                 {
-                    ["read"] = new JArray("ping", "get_capabilities", "get_city_state", "get_camera", "get_selected", "inspect_entity", "get_water_facilities"),
-                    ["control"] = new JArray("create_district","edit_district","set_service_districts","set_camera", "set_simulation_speed", "build_road", "build_network", "upgrade_network", "zone_rectangle", "clear_zoning", "place_building", "relocate_building", "demolish", "purchase_tiles", "set_tax", "set_service_budget", "save_checkpoint", "batch_execute"),
-                    ["constructionQueries"] = new JArray("get_build_prefabs", "get_prefab_details", "get_network", "get_network_edges", "trace_network", "get_zone_cells", "get_operation", "get_batch", "get_city_management", "get_services", "sample_terrain", "get_tiles", "get_buildings", "diagnose_connections"),
+                    ["read"] = new JArray("ping", "get_capabilities", "get_city_state", "get_camera", "get_selected", "inspect_entity", "get_water_facilities", "get_lane_graph", "get_edge_lanes", "get_lane_paths"),
+                    ["control"] = new JArray("create_district","edit_district","set_service_districts","set_camera", "set_simulation_speed", "build_road", "build_roads", "build_courses", "build_network", "upgrade_network", "zone_rectangle", "clear_zoning", "place_building", "place_object", "relocate_building", "demolish", "purchase_tiles", "set_tax", "set_service_budget", "save_checkpoint", "batch_execute", "reset_tool"),
+                    ["constructionQueries"] = new JArray("get_build_prefabs", "get_prefab_details", "get_network", "get_network_edges", "trace_network", "get_zone_cells", "get_operation", "get_batch", "get_city_management", "get_services", "sample_terrain", "get_tiles", "get_buildings", "diagnose_connections", "get_course_schema", "get_prefab_subnets", "patch_prefab_subnets", "get_net_prefab", "patch_net_prefab", "connect_lanes"),
                     ["buildVersion"] = ModVersion, ["liveValidation"] = "community_binary_requires_live_validation",
                     ["visibility"] = new JObject {
                         ["districtAtlas"] = true, ["districtServiceAssignments"] = true,
@@ -180,7 +317,7 @@ namespace CitiesIIAgentBridge
                         .Select(a => new JObject { ["name"] = a.GetName().Name, ["version"] = a.GetName().Version.ToString(), ["status"] = "assembly_loaded_not_health_verified" })),
                     ["planning"] = new JArray("get_district_atlas","get_city_map","get_city_diagnostics","find_building_sites","preview_building","plan_neighborhood","execute_neighborhood","get_neighborhood_plan"),
                     ["simulation"] = new JArray("pause_for_analysis","simulate_step","get_simulation_step","cancel_simulation_step","cancel_batch"),
-                    ["analysisPausesGame"] = true,
+                    ["analysisPausesGame"] = false,
                     ["construction"] = "native_preview_and_apply", ["controlEnabled"] = settings.AllowControl
                 };
                 case "get_city_state": return CityState();
@@ -196,6 +333,8 @@ namespace CitiesIIAgentBridge
                 case "execute_neighborhood": return ExecuteNeighborhood(args);
                 case "get_neighborhood_plan": return NeighborhoodStatus(args);
                 case "cancel_batch": return CancelBatch();
+                case "reset_tool": return ResetTool();
+                case "build_roads": RequireControl(); return StartRoadBatch(args);
                 case "pause_for_analysis": PauseAnalysis(); return Diagnostics(args);
                 case "simulate_step": return BeginSimulation(args);
                 case "cancel_simulation_step": return EndSimulation(args);
@@ -216,8 +355,16 @@ namespace CitiesIIAgentBridge
                     return Inspect(RequireCity(), entity);
                 }
                 case "get_water_facilities": return WaterFacilities();
+                case "get_lane_graph": return LaneGraph(args);
+                case "get_edge_lanes": return EdgeLanes(args);
+                case "get_lane_paths": return LanePaths(args);
+                case "connect_lanes": RequireControl(); return ConnectLanes(args);
                 case "get_build_prefabs": return BuildPrefabs(args);
                 case "get_prefab_details": return PrefabDetails(args);
+                case "get_prefab_subnets": return PrefabSubNets(args);
+                case "patch_prefab_subnets": RequireControl(); return PatchPrefabSubNets(args);
+                case "get_net_prefab": return GetNetPrefab(args);
+                case "patch_net_prefab": RequireControl(); return PatchNetPrefab(args);
                 case "get_network": return Network(args);
                 case "get_network_edges": return NetworkEdges(args);
                 case "trace_network": return NetworkPath(args);
@@ -225,8 +372,11 @@ namespace CitiesIIAgentBridge
                 case "purchase_tiles": return PurchaseTiles(args);
                 case "get_zone_cells": return ZoneCells(args);
                 case "build_road": RequireControl(); return StartRoad(args);
+                case "build_courses": RequireControl(); return StartCourses(args);
+                case "get_course_schema": return CourseSchema();
                 case "build_network": RequireControl(); return StartRoad(args);
                 case "place_building": return PlaceBuilding(args);
+                case "place_object": RequireControl(); return PlaceAnyObject(args);
                 case "relocate_building": if (args["moveIndex"] == null) throw new ArgumentException("moveIndex_required"); return PlaceBuilding(args);
                 case "demolish": return Demolish(args);
                 case "get_city_management": return CityManagement();

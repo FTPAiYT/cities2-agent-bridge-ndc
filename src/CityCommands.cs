@@ -14,14 +14,17 @@ namespace CitiesIIAgentBridge
 {
     public sealed partial class Mod
     {
-        private JObject PlaceBuilding(JObject args)
+        private JObject PlaceBuilding(JObject args) => PlaceObject(args, true);
+        private JObject PlaceAnyObject(JObject args) => PlaceObject(args, false);
+        private JObject PlaceObject(JObject args, bool buildingOnly)
         {
             var w = RequireCity(); RequireControl(); CheckBuildTool(w);
-            var prefab = BuildPrefab<BuildingPrefab>(w, args);
+            var prefab = BuildPrefab<ObjectPrefab>(w, args);
+            if (buildingOnly && !(prefab is BuildingPrefab)) throw new ArgumentException("prefab_is_not_building");
             var point = BuildPoint(w, args["position"] as JObject);
             float rotation = args["rotation"] == null ? 0 : RequiredFloat(args, "rotation");
             point.m_Rotation = quaternion.RotateY(math.radians(rotation));
-            int budget = RequiredInt(args, "maxCost"); if (budget < 0 || budget > 1000000) throw new ArgumentException("invalid_budget");
+            int budget = RequiredInt(args, "maxCost"); if (budget < 0) throw new ArgumentException("invalid_budget");
             Entity move = Entity.Null;
             if (args["moveIndex"] != null) { move = new Entity { Index = RequiredInt(args, "moveIndex"), Version = RequiredInt(args, "moveVersion") }; if (!w.EntityManager.Exists(move) || !w.EntityManager.HasComponent<Game.Buildings.Building>(move)) throw new ArgumentException("invalid_building_to_move"); }
             ControlPoint[] candidates = null;
@@ -32,7 +35,8 @@ namespace CitiesIIAgentBridge
             }
             float snapDistance=args["maxSnapDistance"]==null?32:RequiredFloat(args,"maxSnapDistance");
             if(snapDistance<0 || snapDistance>128)throw new ArgumentException("maxSnapDistance_must_be_0_to_128");
-            w.GetExistingSystemManaged<BridgeObjectTool>().Begin(prefab, point, budget, move,(bool?)args["previewOnly"]==true,candidates,(bool?)args["allowDemolition"]==true,snapDistance);
+            ConstructionAccess.PendingRequest = args;
+            w.GetExistingSystemManaged<BridgeObjectTool>().Begin(prefab, point, budget, move,(bool?)args["previewOnly"]==true,candidates,(bool?)args["allowDemolition"]==true,snapDistance,!buildingOnly);
             return ConstructionAccess.Status(ConstructionAccess.Active);
         }
         private JObject Demolish(JObject args)
