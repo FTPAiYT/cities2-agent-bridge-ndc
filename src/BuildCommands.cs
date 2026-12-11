@@ -70,7 +70,7 @@ namespace CitiesIIAgentBridge
             if (!(tools.activeTool is DefaultToolSystem)) throw new InvalidOperationException("finish_or_cancel_current_tool_first");
             if (tools.ignoreErrors) throw new InvalidOperationException("disable_ignore_errors_before_building");
         }
-        private JObject StartRoad(JObject args)
+        private JObject StartRoad(JObject args, string operation = null)
         {
             var w = RequireCity(); CheckBuildTool(w);
             var p = BuildPrefab<NetPrefab>(w, args); var a = BuildPoint(w, args["start"] as JObject); var b = BuildPoint(w, args["end"] as JObject);
@@ -82,8 +82,14 @@ namespace CitiesIIAgentBridge
             float elevation = args["elevation"] == null ? 0 : RequiredFloat(args,"elevation");
             if (elevation < -100 || elevation > 100) throw new ArgumentException("elevation_out_of_range");
             roadTool.RequestedElevation = elevation;
-            a.m_Elevation = b.m_Elevation = elevation; a.m_HitPosition.y += elevation; b.m_HitPosition.y += elevation;
-            a.m_Position.y += elevation; b.m_Position.y += elevation;
+            roadTool.ExistingOperation = operation;
+            roadTool.SuppressLaneCheck = operation != null;
+            a.m_Elevation = b.m_Elevation = elevation;
+            // A point snapped to an existing node or edge is already at that
+            // height. Adding elevation on top of it makes SnapControlPoints
+            // pull the ends back and arch the middle of the segment.
+            if (a.m_OriginalEntity == Entity.Null) { a.m_HitPosition.y += elevation; a.m_Position.y += elevation; }
+            if (b.m_OriginalEntity == Entity.Null) { b.m_HitPosition.y += elevation; b.m_Position.y += elevation; }
             if (args["control"] is JObject c) { roadTool.ExtraPoints = new[] { BuildPoint(w, c) }; roadTool.RequestedMode = NetToolSystem.Mode.SimpleCurve; }
             roadTool.Begin(p, a, b, budget);
             return ConstructionAccess.Status(ConstructionAccess.Active);
