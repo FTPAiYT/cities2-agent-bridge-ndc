@@ -82,8 +82,12 @@ namespace CitiesIIAgentBridge
             float elevation = args["elevation"] == null ? 0 : RequiredFloat(args,"elevation");
             if (elevation < -100 || elevation > 100) throw new ArgumentException("elevation_out_of_range");
             roadTool.RequestedElevation = elevation;
-            a.m_Elevation = b.m_Elevation = elevation; a.m_HitPosition.y += elevation; b.m_HitPosition.y += elevation;
-            a.m_Position.y += elevation; b.m_Position.y += elevation;
+            a.m_Elevation = b.m_Elevation = elevation;
+            // A point snapped to an existing node or edge is already at that
+            // height. Adding elevation on top of it makes SnapControlPoints
+            // pull the ends back and arch the middle of the segment.
+            if (a.m_OriginalEntity == Entity.Null) { a.m_HitPosition.y += elevation; a.m_Position.y += elevation; }
+            if (b.m_OriginalEntity == Entity.Null) { b.m_HitPosition.y += elevation; b.m_Position.y += elevation; }
             if (args["control"] is JObject c) { roadTool.ExtraPoints = new[] { BuildPoint(w, c) }; roadTool.RequestedMode = NetToolSystem.Mode.SimpleCurve; }
             roadTool.Begin(p, a, b, budget);
             return ConstructionAccess.Status(ConstructionAccess.Active);
