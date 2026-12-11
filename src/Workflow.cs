@@ -23,7 +23,7 @@ namespace CitiesIIAgentBridge
         private bool dispatchingBatch;
         private long batchStartMoney, batchReserve;
         private DateTime batchDeadline;
-        private static readonly string[] batchCommands = { "build_road", "build_network", "upgrade_network", "purchase_tiles", "zone_rectangle", "clear_zoning", "place_building", "relocate_building", "demolish", "set_tax", "set_service_budget", "save_checkpoint", "set_simulation_speed" };
+        private static readonly string[] batchCommands = { "build_road", "build_roads", "build_network", "upgrade_network", "purchase_tiles", "zone_rectangle", "clear_zoning", "place_building", "relocate_building", "demolish", "set_tax", "set_service_budget", "save_checkpoint", "set_simulation_speed" };
 
         private JObject SaveCheckpoint(JObject args)
         {
@@ -89,6 +89,7 @@ namespace CitiesIIAgentBridge
         }
         private void WorkflowTick()
         {
+            DriveRoadBatch();
             if (saveTask != null && saveTask.IsCompleted)
             {
                 bool success = saveTask.Status == TaskStatus.RanToCompletion && saveTask.Result;
