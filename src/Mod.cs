@@ -252,7 +252,7 @@ namespace CitiesIIAgentBridge
         private JObject Dispatch(string command, JObject args)
         {
             // These status polls must not terminate an active bounded simulation step.
-            bool statusOnly = command == "ping" || command == "get_capabilities" || command == "get_operation" || command == "get_batch" || command == "get_simulation_step";
+            bool statusOnly = command == "ping" || command == "get_capabilities" || command == "get_operation" || command == "get_batch" || command == "get_simulation_step" || command == "get_course_schema";
             if(!statusOnly && command != "simulate_step" && command != "cancel_simulation_step" && command != "set_simulation_speed" && command != "set_camera")
             {
                 if(settings.AllowControl) PauseAnalysis();
@@ -267,8 +267,8 @@ namespace CitiesIIAgentBridge
                 case "get_capabilities": return new JObject
                 {
                     ["read"] = new JArray("ping", "get_capabilities", "get_city_state", "get_camera", "get_selected", "inspect_entity", "get_water_facilities", "get_lane_graph", "get_edge_lanes", "get_lane_paths"),
-                    ["control"] = new JArray("create_district","edit_district","set_service_districts","set_camera", "set_simulation_speed", "build_road", "build_network", "upgrade_network", "zone_rectangle", "clear_zoning", "place_building", "relocate_building", "demolish", "purchase_tiles", "set_tax", "set_service_budget", "save_checkpoint", "batch_execute", "connect_lanes", "build_roads", "reset_tool"),
-                    ["constructionQueries"] = new JArray("get_build_prefabs", "get_prefab_details", "get_network", "get_network_edges", "trace_network", "get_zone_cells", "get_operation", "get_batch", "get_city_management", "get_services", "sample_terrain", "get_tiles", "get_buildings", "diagnose_connections"),
+                    ["control"] = new JArray("create_district","edit_district","set_service_districts","set_camera", "set_simulation_speed", "build_road", "build_network", "upgrade_network", "zone_rectangle", "clear_zoning", "place_building", "relocate_building", "demolish", "purchase_tiles", "set_tax", "set_service_budget", "save_checkpoint", "batch_execute", "connect_lanes", "build_roads", "reset_tool", "build_courses", "place_object"),
+                    ["constructionQueries"] = new JArray("get_build_prefabs", "get_prefab_details", "get_network", "get_network_edges", "trace_network", "get_zone_cells", "get_operation", "get_batch", "get_city_management", "get_services", "sample_terrain", "get_tiles", "get_buildings", "diagnose_connections", "get_course_schema", "get_prefab_subnets", "patch_prefab_subnets", "get_net_prefab", "patch_net_prefab", "connect_lanes"),
                     ["buildVersion"] = ModVersion, ["liveValidation"] = "community_binary_requires_live_validation",
                     ["visibility"] = new JObject {
                         ["districtAtlas"] = true, ["districtServiceAssignments"] = true,
@@ -330,12 +330,19 @@ namespace CitiesIIAgentBridge
                 case "get_edge_lanes": return EdgeLanes(args);
                 case "get_lane_paths": return LanePaths(args);
                 case "connect_lanes": RequireControl(); return ConnectLanes(args);
+                case "get_prefab_subnets": return PrefabSubNets(args);
+                case "patch_prefab_subnets": RequireControl(); return PatchPrefabSubNets(args);
+                case "get_net_prefab": return GetNetPrefab(args);
+                case "patch_net_prefab": RequireControl(); return PatchNetPrefab(args);
+                case "get_course_schema": return CourseSchema();
                 case "trace_network": return NetworkPath(args);
                 case "upgrade_network": return UpgradeNetwork(args);
                 case "purchase_tiles": return PurchaseTiles(args);
                 case "get_zone_cells": return ZoneCells(args);
                 case "build_road": RequireControl(); return StartRoad(args);
                 case "build_roads": RequireControl(); return StartRoadBatch(args);
+                case "build_courses": RequireControl(); return StartCourses(args);
+                case "place_object": RequireControl(); return PlaceAnyObject(args);
                 case "reset_tool": return ResetTool();
                 case "build_network": RequireControl(); return StartRoad(args);
                 case "place_building": return PlaceBuilding(args);
