@@ -160,8 +160,8 @@ namespace CitiesIIAgentBridge
                 case "ping": return new JObject { ["pong"] = true, ["modVersion"] = ModVersion };
                 case "get_capabilities": return new JObject
                 {
-                    ["read"] = new JArray("ping", "get_capabilities", "get_city_state", "get_camera", "get_selected", "inspect_entity", "get_water_facilities"),
-                    ["control"] = new JArray("create_district","edit_district","set_service_districts","set_camera", "set_simulation_speed", "build_road", "build_network", "upgrade_network", "zone_rectangle", "clear_zoning", "place_building", "relocate_building", "demolish", "purchase_tiles", "set_tax", "set_service_budget", "save_checkpoint", "batch_execute"),
+                    ["read"] = new JArray("ping", "get_capabilities", "get_city_state", "get_camera", "get_selected", "inspect_entity", "get_water_facilities", "get_lane_graph", "get_edge_lanes", "get_lane_paths"),
+                    ["control"] = new JArray("create_district","edit_district","set_service_districts","set_camera", "set_simulation_speed", "build_road", "build_network", "upgrade_network", "zone_rectangle", "clear_zoning", "place_building", "relocate_building", "demolish", "purchase_tiles", "set_tax", "set_service_budget", "save_checkpoint", "batch_execute", "connect_lanes"),
                     ["constructionQueries"] = new JArray("get_build_prefabs", "get_prefab_details", "get_network", "get_network_edges", "trace_network", "get_zone_cells", "get_operation", "get_batch", "get_city_management", "get_services", "sample_terrain", "get_tiles", "get_buildings", "diagnose_connections"),
                     ["buildVersion"] = ModVersion, ["liveValidation"] = "community_binary_requires_live_validation",
                     ["visibility"] = new JObject {
@@ -220,6 +220,10 @@ namespace CitiesIIAgentBridge
                 case "get_prefab_details": return PrefabDetails(args);
                 case "get_network": return Network(args);
                 case "get_network_edges": return NetworkEdges(args);
+                case "get_lane_graph": return LaneGraph(args);
+                case "get_edge_lanes": return EdgeLanes(args);
+                case "get_lane_paths": return LanePaths(args);
+                case "connect_lanes": RequireControl(); return ConnectLanes(args);
                 case "trace_network": return NetworkPath(args);
                 case "upgrade_network": return UpgradeNetwork(args);
                 case "purchase_tiles": return PurchaseTiles(args);
